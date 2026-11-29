@@ -92,18 +92,9 @@ def resolve_config(args: argparse.Namespace) -> HistoricalIngestionConfig:
     )
     torrent_path = Path(torrent_dir).expanduser()
 
-    # Comments jobs only download; upload and cleanup options apply to submissions.
-    if args.data_type == "comments":
-        if args.upload_s3:
-            raise ValueError(
-                "--upload-s3 is currently supported only for submissions"
-            )
-
-        if args.delete_filtered_jsonl:
-            raise ValueError(
-                "--delete-filtered-jsonl only applies to submissions"
-            )
     upload_s3 = args.upload_s3
+    if args.data_type == "comments" and work_dir is None and (upload_s3 or args.delete_filtered_jsonl):
+        raise ValueError("HISTORICAL_WORK_DIR is required to build/upload Bronze comments Parquet")
     bucket = _setting(args.bucket, "S3_BUCKET", "--bucket", required=upload_s3)
     region = _setting(args.region, "AWS_DEFAULT_REGION", "--region", required=False) or "ap-southeast-1"
 
@@ -148,16 +139,20 @@ def run_historical_ingestion(config: HistoricalIngestionConfig) -> Path:
         month=config.month,
         data_type=config.data_type,
     )
-    if config.data_type == "comments":
+    if config.data_type == "comments" and config.work_dir is None:
         print(f"Downloaded comments: {archive_path}")
         return archive_path
 
     if config.work_dir is None:
-        raise ValueError("HISTORICAL_WORK_DIR is required for submissions")
+        raise ValueError("HISTORICAL_WORK_DIR is required for Bronze extraction")
     partition = Path(f"year={config.year:04d}") / f"month={config.month:02d}"
-    stem = f"{config.subreddit}_posts_{config.year:04d}_{config.month:02d}"
-    filtered_path = config.work_dir / "filtered" / partition / f"{stem}.jsonl"
-    parquet_path = config.work_dir / "parquet" / partition / f"{stem}.parquet"
+    is_comments = config.data_type == "comments"
+    entity_tag = "comments" if is_comments else "posts"
+    stem = f"{config.subreddit}_{entity_tag}_{config.year:04d}_{config.month:02d}"
+    filtered_subdir = "filtered_comments" if is_comments else "filtered"
+    parquet_subdir = "parquet_comments" if is_comments else "parquet"
+    filtered_path = config.work_dir / filtered_subdir / partition / f"{stem}.jsonl"
+    parquet_path = config.work_dir / parquet_subdir / partition / f"{stem}.parquet"
 
     extraction = extract_subreddit(
         input_path=archive_path, output_path=filtered_path, subreddit=config.subreddit,
@@ -166,12 +161,13 @@ def run_historical_ingestion(config: HistoricalIngestionConfig) -> Path:
         raise ValueError(
             f"No records matched r/{config.subreddit} for {config.year:04d}-{config.month:02d}"
         )
-    profile_filtered_posts(
-        jsonl_path=filtered_path,
-        profile_dir=config.work_dir / "profiling",
-        year=config.year,
-        month=config.month,
-    )
+    if not is_comments:
+        profile_filtered_posts(
+            jsonl_path=filtered_path,
+            profile_dir=config.work_dir / "profiling",
+            year=config.year,
+            month=config.month,
+        )
     build_bronze_parquet(
         jsonl_path=filtered_path,
         parquet_path=parquet_path,
@@ -181,12 +177,12 @@ def run_historical_ingestion(config: HistoricalIngestionConfig) -> Path:
     )
     if not parquet_path.is_file():
         raise FileNotFoundError(f"Bronze builder did not create Parquet: {parquet_path}")
-    print(f"Bronze Parquet: {parquet_path}")
+    print(f"Bronze Parquet ({entity_tag}): {parquet_path}")
 
     if config.upload_s3:
         if config.bucket is None:
             raise ValueError("S3 bucket and region are required for upload")
-        key = f"bronze/posts/{partition.as_posix()}/{parquet_path.name}"
+        key = f"bronze/{entity_tag}/{partition.as_posix()}/{parquet_path.name}"
         uploaded_uri = upload_bronze_to_s3(parquet_path, config.bucket, key, config.region)
         print(f"Uploaded Bronze Parquet: {uploaded_uri}")
     if config.delete_filtered_jsonl:

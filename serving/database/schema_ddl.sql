@@ -84,6 +84,37 @@ CREATE TABLE IF NOT EXISTS fact_high_impact_complaints (
     sentiment_score NUMERIC(6, 4) NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS dim_author (
+    author_id SERIAL PRIMARY KEY,
+    author_name VARCHAR(80) NOT NULL UNIQUE,
+    author_fullname VARCHAR(40),
+    is_deleted BOOLEAN DEFAULT FALSE
+);
+
+CREATE TABLE IF NOT EXISTS dim_post_type (
+    post_type_id SERIAL PRIMARY KEY,
+    post_hint VARCHAR(40) NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS fact_comment_activity (
+    comment_id VARCHAR(50) PRIMARY KEY,
+    post_id VARCHAR(50) NOT NULL,
+    date_key INT NOT NULL REFERENCES dim_date(date_key) ON DELETE RESTRICT,
+    model_id INT NOT NULL REFERENCES dim_iphone_model(model_id) ON DELETE RESTRICT,
+    os_id INT NOT NULL REFERENCES dim_os_version(os_id) ON DELETE RESTRICT,
+    issue_id INT NOT NULL REFERENCES dim_issue_category(issue_id) ON DELETE RESTRICT,
+    author_id INT REFERENCES dim_author(author_id) ON DELETE RESTRICT,
+    parent_clean VARCHAR(50),
+    comment_score INT DEFAULT 0,
+    controversiality INT DEFAULT 0,
+    total_awards_received INT DEFAULT 0,
+    is_submitter BOOLEAN DEFAULT FALSE,
+    sentiment VARCHAR(20),
+    sentiment_score NUMERIC(6, 4),
+    deleted_by_mod BOOLEAN DEFAULT FALSE,
+    deleted_by_auto BOOLEAN DEFAULT FALSE
+);
+
 -- ============================================================================
 -- 3. SNOWFLAKE SCHEMA (3NF NORMALIZED HIERARCHICAL DIMENSIONS FOR COMPARISON)
 -- ============================================================================
@@ -154,4 +185,6 @@ CREATE INDEX IF NOT EXISTS idx_ffs_date_model ON fact_feedback_summary(date_key,
 CREATE INDEX IF NOT EXISTS idx_ffs_issue ON fact_feedback_summary(issue_id);
 CREATE INDEX IF NOT EXISTS idx_fei_anomaly ON fact_emerging_issues(date_key, growth_rate_pct DESC) WHERE is_anomaly = TRUE;
 CREATE INDEX IF NOT EXISTS idx_fhic_engagement ON fact_high_impact_complaints(engagement_score DESC);
+CREATE INDEX IF NOT EXISTS idx_fca_date_post ON fact_comment_activity(date_key, post_id);
+CREATE INDEX IF NOT EXISTS idx_fca_issue ON fact_comment_activity(issue_id);
 CREATE INDEX IF NOT EXISTS idx_snow_ffs_date_model ON snow_fact_feedback_summary(date_key, model_id);

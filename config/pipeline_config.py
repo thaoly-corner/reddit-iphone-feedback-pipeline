@@ -120,6 +120,15 @@ class StorageConfig:
         return str(self.parquet_dir)
 
     @property
+    def bronze_comments_path(self) -> str:
+        """Base Bronze path containing monthly comment partitions (RC_*.zst)."""
+        if self.use_s3:
+            if not self.s3_bucket:
+                raise ValueError("S3_BUCKET is required when use_s3=True")
+            return f"s3a://{self.s3_bucket}/bronze/comments"
+        return str(self.project_root / "parquet_comments")
+
+    @property
     def silver_posts_path(self) -> str:
         if self.use_s3:
             if not self.s3_bucket:
@@ -128,6 +137,15 @@ class StorageConfig:
                 f"s3a://{self.s3_bucket}/silver/posts"
             )
         return str(self.project_root / "silver" / "posts")
+
+    @property
+    def silver_comments_path(self) -> str:
+        """Base Silver path containing cleaned & enriched comment partitions."""
+        if self.use_s3:
+            if not self.s3_bucket:
+                raise ValueError("S3_BUCKET is required when use_s3=True")
+            return f"s3a://{self.s3_bucket}/silver/comments"
+        return str(self.project_root / "silver" / "comments")
 
     @property
     def gold_base_path(self) -> str:

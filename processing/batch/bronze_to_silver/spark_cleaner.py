@@ -2,6 +2,7 @@
 Main Bronze-to-Silver Engine: SparkSession Initialization and PySpark Window Deduplication.
 """
 import os
+import sys
 from pathlib import Path
 
 import pyspark
@@ -16,6 +17,8 @@ from config.spark_storage import build_s3a_options, detect_hadoop_version
 
 def build_spark_session(app_name: str, storage_cfg: StorageConfig) -> SparkSession:
     """Khoi tao SparkSession toi uu hoa Apache Arrow Vectorized Execution."""
+    os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
+    os.environ.setdefault("PYSPARK_DRIVER_PYTHON", sys.executable)
     builder = (
         SparkSession.builder
         .appName(app_name)
@@ -47,3 +50,15 @@ def deduplicate_bronze_posts(bronze_df: DataFrame) -> DataFrame:
     if "crosspost_parent_list" not in dedup_df.columns:
         dedup_df = dedup_df.withColumn("crosspost_parent_list", F.lit(None).cast(StringType()))
     return dedup_df
+
+
+def deduplicate_bronze_comments(bronze_df: DataFrame) -> DataFrame:
+    """Deduplicate Bronze comments by `id` ordering by `created_utc` DESC."""
+    window_dedup = Window.partitionBy("id").orderBy(F.col("created_utc").desc())
+    return (
+        bronze_df
+        .filter(F.col("id").isNotNull())
+        .withColumn("_rn", F.row_number().over(window_dedup))
+        .filter(F.col("_rn") == 1)
+        .drop("_rn")
+    )

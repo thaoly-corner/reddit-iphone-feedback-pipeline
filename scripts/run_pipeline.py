@@ -47,6 +47,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=defaults.schema_paradigm,
         choices=["star", "snowflake", "galaxy", "obt"]
     )
+    parser.add_argument(
+        "--include-comments",
+        action="store_true",
+        help="Also run Silver/Gold/Serving comment analytics pipeline when bronze/comments is available",
+    )
     return parser.parse_args(argv)
 
 
@@ -70,12 +75,20 @@ def main(argv: Sequence[str] | None = None) -> None:
     spark = build_spark_session("Reddit_iPhone_VoC_Medallion_Pipeline", storage_cfg)
     try:
         if args.stage in {"all", "silver"}:
-            from processing.batch.enrichment.silver_enrichment import run_silver_pipeline
+            from processing.batch.enrichment.silver_enrichment import (
+                run_silver_comments_pipeline,
+                run_silver_pipeline,
+            )
 
-            run_silver_pipeline(spark, storage_cfg, DomainTaxonomyConfig(), exec_cfg=exec_cfg)
+            taxonomy_cfg = DomainTaxonomyConfig()
+            run_silver_pipeline(spark, storage_cfg, taxonomy_cfg, exec_cfg=exec_cfg)
             # Count the persisted result without re-running sentiment inference.
             count = spark.read.parquet(storage_cfg.silver_posts_path).count()
-            print(f"Silver layer completed ({count} records).")
+            print(f"Silver posts layer completed ({count} records).")
+            if args.include_comments:
+                run_silver_comments_pipeline(spark, storage_cfg, taxonomy_cfg, exec_cfg=exec_cfg)
+                cmt_count = spark.read.parquet(storage_cfg.silver_comments_path).count()
+                print(f"Silver comments layer completed ({cmt_count} records).")
 
         if args.stage in {"all", "gold"}:
             from processing.batch.silver_to_gold.gold_datamarts import build_gold_datamarts
@@ -89,6 +102,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
                 print("Registered Gold views:", register_hive_metastore_tables(spark, storage_cfg.gold_base_path))
             else:
+                from config.gold_marts import ALL_GOLD_MART_NAMES, GOLD_MART_NAMES
                 from serving.database.postgres_loader import UnifiedServingPipelineLoader
 
                 loader = UnifiedServingPipelineLoader(storage_cfg, DatabaseConfig(), exec_cfg=exec_cfg)
@@ -96,7 +110,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                     loader.initialize_schema()
                     sync_stats = loader.sync_dimensions_and_facts(spark=spark)
                     print("Legacy serving facts:", sync_stats)
-                    print("Gold serving tables:", loader.sync_gold_marts(spark=spark))
+                    mart_names = ALL_GOLD_MART_NAMES if args.include_comments else GOLD_MART_NAMES
+                    print("Gold serving tables:", loader.sync_gold_marts(spark=spark, mart_names=mart_names))
+                    if args.include_comments:
+                        cmt_facts = loader.sync_comments_fact(spark=spark)
+                        print("Comment serving facts:", cmt_facts)
                 finally:
                     loader.engine.dispose()
     finally:

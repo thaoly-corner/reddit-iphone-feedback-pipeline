@@ -12,7 +12,7 @@ import pandas as pd
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.column import Column
-from pyspark.sql.types import FloatType, IntegerType, StringType
+from pyspark.sql.types import BooleanType, DoubleType, FloatType, IntegerType, StringType
 
 from config.pipeline_config import (
     DomainTaxonomyConfig,
@@ -29,9 +29,17 @@ from processing.batch.bronze_to_silver.alternatives.hadoop_mapreduce_silver impo
     run_silver_via_hadoop_mapreduce,
 )
 from processing.batch.bronze_to_silver.spark_cleaner import (
-    # build_spark_session,
+    deduplicate_bronze_comments,
     deduplicate_bronze_posts,
 )
+
+
+def _opt_col(df: DataFrame, name: str, dtype: Any, default: Any = None) -> Column:
+    """Safely read an optional Bronze column, falling back to a typed default."""
+    if name in df.columns:
+        col = F.col(name).cast(dtype)
+        return F.coalesce(col, F.lit(default).cast(dtype)) if default is not None else col
+    return F.lit(default).cast(dtype)
 
 QUESTION_PATTERN = (
     r"(?i)"
@@ -124,17 +132,46 @@ def run_silver_pipeline(
     dedup_df = deduplicate_bronze_posts(bronze_df)
 
     extraction_udf = create_text_recovery_and_taxonomy_udf(taxonomy_cfg)
+    raw_selftext = _opt_col(dedup_df, "selftext", StringType(), "")
+    raw_author = _opt_col(dedup_df, "author", StringType(), "[unknown]")
+    raw_author_fullname = _opt_col(dedup_df, "author_fullname", StringType(), None)
+    raw_url = _opt_col(dedup_df, "url", StringType(), "")
+    raw_domain = _opt_col(dedup_df, "domain", StringType(), "")
+    raw_subreddit = _opt_col(dedup_df, "subreddit", StringType(), "iphone")
+    raw_title = _opt_col(dedup_df, "title", StringType(), "")
+
+    # Title-to-URL token overlap (%) for spam detection (inspired by Reddit-Streaming-Lakehouse).
+    title_words = F.array_distinct(F.filter(F.split(F.lower(raw_title), r"[^a-z0-9]+"), lambda w: F.length(w) >= 3))
+    url_lower = F.lower(raw_url)
+    matched_words = F.size(F.filter(title_words, lambda w: url_lower.contains(w)))
+    match_percent_expr = F.when(
+        F.size(title_words) > 0,
+        F.round((matched_words * F.lit(100.0)) / F.size(title_words), 2),
+    ).otherwise(F.lit(0.0)).cast(DoubleType())
+
+    acc_deleted_expr = (raw_author == F.lit("[deleted]")) & raw_author_fullname.isNull()
+    post_deleted_expr = raw_selftext == F.lit("[removed]")
+    is_post_spam_expr = (match_percent_expr >= F.lit(60.0)) & (raw_domain != F.concat(F.lit("self."), raw_subreddit))
+    post_status_expr = (
+        F.when(acc_deleted_expr, F.lit("AuthorDeleted"))
+        .when(raw_selftext == F.lit("[deleted]"), F.lit("SelfDeleted"))
+        .when(F.lower(raw_title).contains("[ removed by moderator ]") | post_deleted_expr, F.lit("ModDeleted"))
+        .when(raw_author == F.lit("AutoModerator"), F.lit("AutoDeleted"))
+        .otherwise(F.lit("Active"))
+    )
+
     enriched_df = dedup_df.withColumn(
         "_extracted",
         extraction_udf(
-            F.col("title").cast(StringType()),
-            F.col("selftext").cast(StringType()),
+            raw_title,
+            raw_selftext,
             F.col("crosspost_parent_list").cast(StringType())
         )
     ).select(
         F.col("id").alias("post_id"),
-        F.coalesce(F.col("author"), F.lit("[unknown]")).alias("author"),
-        F.coalesce(F.col("title"), F.lit("")).alias("title"),
+        raw_author.alias("author"),
+        raw_author_fullname.alias("author_fullname"),
+        raw_title.alias("title"),
         F.col("_extracted.clean_text").alias("clean_text"),
         F.col("_extracted.iphone_model").alias("iphone_model"),
         F.col("_extracted.ios_version").alias("ios_version"),
@@ -145,7 +182,23 @@ def run_silver_pipeline(
         F.coalesce(F.col("num_comments"), F.lit(0)).cast(IntegerType()).alias("num_comments"),
         F.coalesce(F.col("upvote_ratio"), F.lit(0.5)).cast(FloatType()).alias("upvote_ratio"),
         F.coalesce(F.col("permalink"), F.lit("")).alias("permalink"),
-        F.coalesce(F.col("subreddit"), F.lit("iphone")).alias("subreddit"),
+        raw_url.alias("url"),
+        raw_domain.alias("domain"),
+        _opt_col(dedup_df, "post_hint", StringType(), "UNKNOWN").alias("post_hint"),
+        _opt_col(dedup_df, "link_flair_text", StringType(), None).alias("link_flair_text"),
+        _opt_col(dedup_df, "total_awards_received", IntegerType(), 0).alias("total_awards_received"),
+        _opt_col(dedup_df, "edited", BooleanType(), False).alias("edited"),
+        _opt_col(dedup_df, "locked", BooleanType(), False).alias("locked"),
+        _opt_col(dedup_df, "spoiler", BooleanType(), False).alias("spoiler"),
+        _opt_col(dedup_df, "over_18", BooleanType(), False).alias("over_18"),
+        _opt_col(dedup_df, "stickied", BooleanType(), False).alias("stickied"),
+        _opt_col(dedup_df, "is_original_content", BooleanType(), False).alias("is_original_content"),
+        acc_deleted_expr.alias("acc_deleted"),
+        post_deleted_expr.alias("post_deleted"),
+        match_percent_expr.alias("match_percent"),
+        is_post_spam_expr.alias("is_post_spam"),
+        post_status_expr.alias("post_status"),
+        raw_subreddit.alias("subreddit"),
         F.col("created_utc").cast("long").alias("created_utc")
     )
 
@@ -211,6 +264,102 @@ def run_silver_pipeline(
     )
 
     return final_silver_df
+
+
+def run_silver_comments_pipeline(
+    spark: SparkSession,
+    storage_cfg: StorageConfig,
+    taxonomy_cfg: DomainTaxonomyConfig,
+    exec_cfg: PipelineExecutionConfig | None = None,
+    partition_filter: tuple[int, int] | None = None,
+) -> DataFrame:
+    """
+    Thuc thi Pipeline Tang Silver cho Binh luan (Bronze Comments -> Silver Partitioned Parquet):
+    - Khu trung lap theo comment id (`created_utc` DESC)
+    - Lam sach khoa lien ket (`parent_clean`, `post_id` tu `link_id`)
+    - Gắn co kiem duyet & xoa (`acc_deleted`, `cmt_deleted`, `deleted_by_mod`, `deleted_by_auto`)
+    - Trich xuat thuc the/taxonomy loi, cam xuc RoBERTa/Lexicon va nhom ho tro.
+    """
+    if exec_cfg is None:
+        exec_cfg = PipelineExecutionConfig()
+
+    spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+    bronze_df = spark.read.parquet(storage_cfg.bronze_comments_path)
+    if partition_filter is not None and {"year", "month"}.issubset(bronze_df.columns):
+        target_year, target_month = partition_filter
+        bronze_df = bronze_df.filter(
+            (F.col("year") == target_year) & (F.col("month") == target_month)
+        )
+
+    dedup_df = deduplicate_bronze_comments(bronze_df)
+    raw_body = _opt_col(dedup_df, "body", StringType(), "")
+    raw_author = _opt_col(dedup_df, "author", StringType(), "[unknown]")
+    raw_author_fullname = _opt_col(dedup_df, "author_fullname", StringType(), None)
+    raw_parent = _opt_col(dedup_df, "parent_id", StringType(), "")
+    raw_link = _opt_col(dedup_df, "link_id", StringType(), "")
+
+    extraction_udf = create_text_recovery_and_taxonomy_udf(taxonomy_cfg)
+    enriched_df = dedup_df.withColumn(
+        "_extracted",
+        extraction_udf(F.lit(""), raw_body, F.lit(None).cast(StringType())),
+    ).select(
+        F.col("id").cast(StringType()).alias("comment_id"),
+        F.regexp_replace(raw_link, r"^t3_", "").alias("post_id"),
+        F.regexp_replace(raw_parent, r"^t[13]_", "").alias("parent_clean"),
+        raw_author.alias("author"),
+        raw_author_fullname.alias("author_fullname"),
+        raw_body.alias("body"),
+        F.col("_extracted.clean_text").alias("clean_text"),
+        F.col("_extracted.iphone_model").alias("iphone_model"),
+        F.col("_extracted.ios_version").alias("ios_version"),
+        F.col("_extracted.feature_category").alias("feature_category"),
+        F.col("_extracted.issue_category").alias("issue_category"),
+        _opt_col(dedup_df, "score", IntegerType(), 0).alias("comment_score"),
+        _opt_col(dedup_df, "controversiality", IntegerType(), 0).alias("controversiality"),
+        _opt_col(dedup_df, "total_awards_received", IntegerType(), 0).alias("total_awards_received"),
+        _opt_col(dedup_df, "is_submitter", BooleanType(), False).alias("is_submitter"),
+        _opt_col(dedup_df, "edited", BooleanType(), False).alias("edited"),
+        _opt_col(dedup_df, "stickied", BooleanType(), False).alias("stickied"),
+        _opt_col(dedup_df, "permalink", StringType(), "").alias("permalink"),
+        _opt_col(dedup_df, "subreddit", StringType(), "iphone").alias("subreddit"),
+        ((raw_author == F.lit("[deleted]")) & raw_author_fullname.isNull()).alias("acc_deleted"),
+        (raw_body == F.lit("[removed]")).alias("cmt_deleted"),
+        F.lower(raw_author).endswith("-modteam").alias("deleted_by_mod"),
+        (raw_author == F.lit("AutoModerator")).alias("deleted_by_auto"),
+        F.col("created_utc").cast("long").alias("created_utc"),
+    )
+
+    chosen_sentiment_udf = (
+        lexicon_sentiment_pandas_udf
+        if exec_cfg.silver_engine == "pyspark_lexicon"
+        else transformer_sentiment_udf
+    )
+    support_category_expr = build_support_category_expr(taxonomy_cfg)
+
+    final_comments_df = (
+        enriched_df
+        .withColumn("_sent", chosen_sentiment_udf(F.col("clean_text")))
+        .withColumn("sentiment", F.col("_sent.sentiment"))
+        .withColumn("sentiment_score", F.col("_sent.sentiment_score"))
+        .drop("_sent")
+        .withColumn("is_question", F.col("clean_text").rlike(QUESTION_PATTERN))
+        .withColumn(
+            "support_category",
+            F.when(F.col("is_question"), support_category_expr).otherwise(F.lit(None).cast(StringType())),
+        )
+        .withColumn("created_datetime", F.to_timestamp(F.from_unixtime(F.col("created_utc"))))
+        .withColumn("feedback_date", F.to_date(F.col("created_datetime")))
+        .withColumn("feedback_year", F.year(F.col("feedback_date")))
+        .withColumn("feedback_month", F.month(F.col("feedback_date")))
+    )
+
+    (
+        final_comments_df.write
+        .mode("overwrite")
+        .partitionBy("feedback_year", "feedback_month")
+        .parquet(storage_cfg.silver_comments_path)
+    )
+    return final_comments_df
 
 
 def benchmark_silver_enrichment_engines(

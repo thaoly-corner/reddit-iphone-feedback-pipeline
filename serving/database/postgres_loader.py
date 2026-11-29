@@ -15,7 +15,7 @@ import pandas as pd
 from sqlalchemy import create_engine, text
 
 from config.pipeline_config import StorageConfig, DatabaseConfig, PipelineExecutionConfig
-from config.gold_marts import GOLD_MART_NAMES
+from config.gold_marts import ALL_GOLD_MART_NAMES, GOLD_MART_NAMES
 
 if TYPE_CHECKING:
     from pyspark.sql import SparkSession
@@ -44,7 +44,7 @@ class UnifiedServingPipelineLoader:
         spark: 'SparkSession | None' = None,
         partition_year: int | None = None,
     ) -> pd.DataFrame:
-        if name not in GOLD_MART_NAMES:
+        if name not in ALL_GOLD_MART_NAMES:
             raise ValueError(f"Unknown Gold mart: {name}")
         path = f"{self.storage_cfg.gold_base_path}/{name}"
         if spark is not None:
@@ -77,7 +77,7 @@ class UnifiedServingPipelineLoader:
         full-table drop downtime and multi-year driver OOM).
         """
         names = tuple(GOLD_MART_NAMES if mart_names is None else mart_names)
-        if not set(names).issubset(GOLD_MART_NAMES):
+        if not set(names).issubset(ALL_GOLD_MART_NAMES):
             raise ValueError("mart_names must contain only registered Gold mart names")
         counts = {}
         for name in names:
@@ -170,6 +170,36 @@ class UnifiedServingPipelineLoader:
                 reddit_score INTEGER NOT NULL, num_comments INTEGER NOT NULL,
                 engagement_score INTEGER NOT NULL, sentiment_score REAL NOT NULL
             )""",
+            """CREATE TABLE IF NOT EXISTS dim_author (
+                author_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                author_name TEXT NOT NULL UNIQUE,
+                author_fullname TEXT,
+                is_deleted INTEGER DEFAULT 0
+            )""",
+            """CREATE TABLE IF NOT EXISTS dim_post_type (
+                post_type_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                post_hint TEXT NOT NULL UNIQUE
+            )""",
+            """CREATE TABLE IF NOT EXISTS fact_comment_activity (
+                comment_id TEXT PRIMARY KEY,
+                post_id TEXT NOT NULL,
+                date_key INTEGER NOT NULL,
+                model_id INTEGER NOT NULL,
+                os_id INTEGER NOT NULL,
+                issue_id INTEGER NOT NULL,
+                author_id INTEGER,
+                parent_clean TEXT,
+                comment_score INTEGER DEFAULT 0,
+                controversiality INTEGER DEFAULT 0,
+                total_awards_received INTEGER DEFAULT 0,
+                is_submitter INTEGER DEFAULT 0,
+                sentiment TEXT,
+                sentiment_score REAL,
+                deleted_by_mod INTEGER DEFAULT 0,
+                deleted_by_auto INTEGER DEFAULT 0
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_fca_date_post ON fact_comment_activity(date_key, post_id)",
+            "CREATE INDEX IF NOT EXISTS idx_fca_issue ON fact_comment_activity(issue_id)",
             """CREATE TABLE IF NOT EXISTS snow_dim_model_series (
                 series_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 series_name TEXT NOT NULL UNIQUE, release_generation INTEGER
@@ -488,6 +518,146 @@ class UnifiedServingPipelineLoader:
             "fact_emerging_issues_rows": emerging_upserted,
             "fact_high_impact_complaints_rows": complaints_upserted
         }
+
+    def sync_comments_fact(
+        self,
+        spark: 'SparkSession | None' = None,
+        partition_year: int | None = None,
+    ) -> int:
+        """Idempotently sync silver/comments into dim_author + fact_comment_activity."""
+        path = self.storage_cfg.silver_comments_path
+        try:
+            if spark is not None:
+                sdf = spark.read.parquet(path)
+                if partition_year is not None and "feedback_year" in sdf.columns:
+                    from pyspark.sql import functions as F
+                    sdf = sdf.filter(F.col("feedback_year") == int(partition_year))
+                df_comments = sdf.toPandas()
+            else:
+                if not Path(path).exists():
+                    return 0
+                df_comments = pd.read_parquet(path)
+                if partition_year is not None and "feedback_year" in df_comments.columns:
+                    df_comments = df_comments[df_comments["feedback_year"] == int(partition_year)]
+        except Exception:
+            return 0
+
+        if df_comments.empty:
+            return 0
+
+        upserted = 0
+        with self.engine.begin() as conn:
+            for dt in pd.to_datetime(df_comments["feedback_date"].unique()):
+                date_key = int(dt.strftime("%Y%m%d"))
+                conn.execute(
+                    text("""
+                        INSERT INTO dim_date (date_key, full_date, day_name, day_of_week, day_of_month, week_of_year, month, quarter, year, is_weekend)
+                        VALUES (:dk, :fd, :dn, :dow, :dom, :woy, :m, :q, :y, :iw)
+                        ON CONFLICT (date_key) DO NOTHING
+                    """),
+                    {
+                        "dk": date_key, "fd": str(dt.date()), "dn": dt.strftime("%A"),
+                        "dow": int(dt.dayofweek + 1), "dom": int(dt.day),
+                        "woy": int(dt.isocalendar().week), "m": int(dt.month),
+                        "q": int(dt.quarter), "y": int(dt.year),
+                        "iw": (1 if dt.dayofweek >= 5 else 0) if self.is_sqlite else bool(dt.dayofweek >= 5),
+                    },
+                )
+
+            for model_name in df_comments["iphone_model"].unique():
+                parts = str(model_name).split()
+                series_nm = " ".join(parts[:2]) if len(parts) >= 2 else str(model_name)
+                form_fac = " ".join(parts[2:]) if len(parts) > 2 else "Standard"
+                conn.execute(
+                    text("""
+                        INSERT INTO dim_iphone_model (model_name, series, form_factor)
+                        VALUES (:mn, :sr, :ff)
+                        ON CONFLICT (model_name) DO NOTHING
+                    """),
+                    {"mn": str(model_name), "sr": series_nm, "ff": form_fac},
+                )
+
+            for os_ver in df_comments["ios_version"].unique():
+                major = str(os_ver).split(".")[0] if "iOS" in str(os_ver) else "Unspecified"
+                conn.execute(
+                    text("""
+                        INSERT INTO dim_os_version (version_name, major_release)
+                        VALUES (:vn, :mr)
+                        ON CONFLICT (version_name) DO NOTHING
+                    """),
+                    {"vn": str(os_ver), "mr": major},
+                )
+
+            for feat, iss in df_comments[["feature_category", "issue_category"]].drop_duplicates().itertuples(index=False):
+                sev = "CRITICAL" if any(k in str(iss) for k in ["Overheating", "Failure", "Freeze"]) else "MEDIUM"
+                conn.execute(
+                    text("""
+                        INSERT INTO dim_issue_category (feature_name, issue_name, severity_tier)
+                        VALUES (:fn, :inm, :sev)
+                        ON CONFLICT (feature_name, issue_name) DO NOTHING
+                    """),
+                    {"fn": str(feat), "inm": str(iss), "sev": sev},
+                )
+
+            for _, arow in df_comments[["author", "author_fullname", "acc_deleted"]].drop_duplicates(subset=["author"]).iterrows():
+                conn.execute(
+                    text("""
+                        INSERT INTO dim_author (author_name, author_fullname, is_deleted)
+                        VALUES (:an, :af, :idel)
+                        ON CONFLICT (author_name) DO NOTHING
+                    """),
+                    {
+                        "an": str(arow["author"]),
+                        "af": None if pd.isna(arow["author_fullname"]) else str(arow["author_fullname"]),
+                        "idel": (1 if bool(arow["acc_deleted"]) else 0) if self.is_sqlite else bool(arow["acc_deleted"]),
+                    },
+                )
+
+            model_map = dict(conn.execute(text("SELECT model_name, model_id FROM dim_iphone_model")).fetchall())
+            os_map = dict(conn.execute(text("SELECT version_name, os_id FROM dim_os_version")).fetchall())
+            issue_map = {(f, i): iid for iid, f, i in conn.execute(text("SELECT issue_id, feature_name, issue_name FROM dim_issue_category")).fetchall()}
+            author_map = dict(conn.execute(text("SELECT author_name, author_id FROM dim_author")).fetchall())
+
+            for _, r in df_comments.iterrows():
+                dk = int(pd.to_datetime(r["feedback_date"]).strftime("%Y%m%d"))
+                to_bool = (lambda v: 1 if bool(v) else 0) if self.is_sqlite else bool
+                conn.execute(
+                    text("""
+                        INSERT INTO fact_comment_activity (
+                            comment_id, post_id, date_key, model_id, os_id, issue_id, author_id,
+                            parent_clean, comment_score, controversiality, total_awards_received,
+                            is_submitter, sentiment, sentiment_score, deleted_by_mod, deleted_by_auto
+                        ) VALUES (
+                            :cid, :pid, :dk, :mid, :oid, :iid, :aid,
+                            :pc, :sc, :cont, :aw, :sub, :sent, :sscore, :dmod, :dauto
+                        )
+                        ON CONFLICT (comment_id) DO UPDATE SET
+                            comment_score = EXCLUDED.comment_score,
+                            controversiality = EXCLUDED.controversiality,
+                            sentiment = EXCLUDED.sentiment,
+                            sentiment_score = EXCLUDED.sentiment_score
+                    """),
+                    {
+                        "cid": str(r["comment_id"]),
+                        "pid": str(r["post_id"]),
+                        "dk": dk,
+                        "mid": model_map[r["iphone_model"]],
+                        "oid": os_map[r["ios_version"]],
+                        "iid": issue_map[(r["feature_category"], r["issue_category"])],
+                        "aid": author_map[str(r["author"])],
+                        "pc": str(r["parent_clean"]),
+                        "sc": int(r["comment_score"]),
+                        "cont": int(r["controversiality"]),
+                        "aw": int(r["total_awards_received"]),
+                        "sub": to_bool(r["is_submitter"]),
+                        "sent": str(r["sentiment"]),
+                        "sscore": float(r["sentiment_score"]),
+                        "dmod": to_bool(r["deleted_by_mod"]),
+                        "dauto": to_bool(r["deleted_by_auto"]),
+                    },
+                )
+                upserted += 1
+        return upserted
 
     def query_serving_mart(self) -> pd.DataFrame:
         """

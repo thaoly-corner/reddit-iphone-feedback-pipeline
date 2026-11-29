@@ -223,4 +223,39 @@ def build_gold_datamarts(
     for name in ("recurring_issues", "support_demand"):
         marts[name].write.mode("overwrite").parquet(f"{gold_base}/{name}")
 
+    # Optional Comment Analytics Mart (built automatically if silver/comments exists)
+    try:
+        silver_comments_df = spark.read.parquet(storage_cfg.silver_comments_path)
+        if window_start_date is not None:
+            silver_comments_df = silver_comments_df.filter(
+                F.col("feedback_date") >= F.to_date(F.lit(window_start_date))
+            )
+        comment_mart_df = build_comment_analytics_mart(silver_comments_df)
+        comment_mart_df.write.mode("overwrite").partitionBy("feedback_year").parquet(f"{gold_base}/comment_analytics")
+        marts["comment_analytics"] = comment_mart_df
+    except Exception:
+        # Backward-compatible: silver/comments is optional until RC_*.zst is ingested.
+        pass
+
     return marts
+
+
+def build_comment_analytics_mart(silver_comments_df: DataFrame) -> DataFrame:
+    """Daily comment sentiment, controversy, and moderation summary by model/feature/issue."""
+    return (
+        silver_comments_df
+        .groupBy("feedback_date", "iphone_model", "feature_category", "issue_category")
+        .agg(
+            F.count("comment_id").alias("total_comments"),
+            F.sum(F.when(F.col("sentiment") == "POSITIVE", 1).otherwise(0)).alias("positive_count"),
+            F.sum(F.when(F.col("sentiment") == "NEUTRAL", 1).otherwise(0)).alias("neutral_count"),
+            F.sum(F.when(F.col("sentiment") == "NEGATIVE", 1).otherwise(0)).alias("negative_count"),
+            F.round(F.avg("sentiment_score"), 4).alias("avg_sentiment_score"),
+            F.round(F.avg("comment_score"), 2).alias("avg_comment_score"),
+            F.sum(F.when(F.col("controversiality") > 0, 1).otherwise(0)).alias("controversial_count"),
+            F.sum(F.when(F.col("is_submitter"), 1).otherwise(0)).alias("submitter_reply_count"),
+            F.sum(F.when(F.col("deleted_by_mod"), 1).otherwise(0)).alias("mod_deleted_count"),
+            F.sum(F.when(F.col("deleted_by_auto"), 1).otherwise(0)).alias("auto_deleted_count"),
+        )
+        .withColumn("feedback_year", F.year(F.col("feedback_date")))
+    )
