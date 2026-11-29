@@ -62,3 +62,7 @@ logs/
 # Node / web app
 node_modules/
 application/web/dist/
+
+# Report (LaTeX / PDF)
+/Data_Engineering/
+

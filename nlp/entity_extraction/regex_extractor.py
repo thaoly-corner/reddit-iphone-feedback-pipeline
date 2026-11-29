@@ -4,12 +4,61 @@ including Crosspost Text Recovery and Normalization.
 """
 import json
 import re
+import unicodedata
 from typing import Tuple
 from pyspark.sql import functions as F
 from pyspark.sql.types import StructType, StructField, StringType
 
 from config.pipeline_config import DomainTaxonomyConfig
 from nlp.issue_classification.issue_classifier import classify_feature_and_issue
+
+OTHER_MODEL = "Other / Unspecified"
+OTHER_IOS = "iOS Unspecified"
+
+_VALID_MODEL_NUMBERS = {4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17}
+_MODEL_SUFFIX = {"promax": " Pro Max", "pro": " Pro", "plus": " Plus", "mini": " Mini", "air": " Air", None: ""}
+_CANON_MODEL_RE = re.compile(r"iphone(\d{1,2}|xr|xs|x|se)(promax|pro|plus|mini|air)?")
+_CANON_IOS_RE = re.compile(r"ios(\d{1,2})((?:\.\d+)*)(beta)?")
+_VALID_IOS_MAJOR = {15, 16, 17, 18, 26, 27}
+
+
+def _fold_label(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", text)
+    stripped = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    return re.sub(r"\s+", "", stripped.lower())
+
+
+def canonical_model_label(raw: str | None) -> str:
+    """Normalize spacing/casing variants and drop non-existent iPhone generations."""
+    if not raw or raw == OTHER_MODEL:
+        return OTHER_MODEL
+    match = _CANON_MODEL_RE.fullmatch(_fold_label(raw))
+    if not match:
+        return OTHER_MODEL
+    ident, suffix = match.group(1), match.group(2)
+    if ident.isdigit():
+        num = int(ident)
+        if num not in _VALID_MODEL_NUMBERS:
+            return OTHER_MODEL
+        base = f"iPhone {num}"
+    else:
+        base = f"iPhone {ident.upper()}"
+    return base + _MODEL_SUFFIX[suffix]
+
+
+def canonical_ios_label(raw: str | None) -> str:
+    """Normalize iOS version spacing/casing and drop out-of-range major versions."""
+    if not raw or raw == OTHER_IOS:
+        return OTHER_IOS
+    match = _CANON_IOS_RE.fullmatch(_fold_label(raw))
+    if not match:
+        return OTHER_IOS
+    major = int(match.group(1))
+    if major not in _VALID_IOS_MAJOR:
+        return OTHER_IOS
+    minor = match.group(2) or ""
+    beta = " Beta" if match.group(3) else ""
+    return f"iOS {major}{minor}{beta}"
 
 
 def extract_and_enrich_record(
@@ -51,26 +100,19 @@ def extract_and_enrich_record(
     clean_txt = re.sub(r"(&amp;|&lt;|&gt;|~~|\*\*|__)", " ", clean_txt)
     clean_txt = re.sub(r"\s+", " ", clean_txt).strip()
 
-    model_match = model_pattern.search(clean_txt)
-    if model_match:
-        raw_model = re.sub(r"\s+", " ", model_match.group(1)).strip().title()
-        iphone_model = (
-            raw_model
-            .replace("Iphone", "iPhone")
-            .replace("Se", "SE")
-            .replace("Xr", "XR")
-            .replace("Xs", "XS")
-        )
-    else:
-        iphone_model = "Other / Unspecified"
+    iphone_model = OTHER_MODEL
+    for model_match in model_pattern.finditer(clean_txt):
+        candidate = canonical_model_label(model_match.group(1))
+        if candidate != OTHER_MODEL:
+            iphone_model = candidate
+            break
 
-    ios_match = ios_pattern.search(clean_txt)
-    if ios_match:
-        raw_ios = re.sub(r"\s+", " ", ios_match.group(1)).strip()
-        parts = raw_ios.split(" ")
-        ios_version = f"iOS {' '.join(parts[1:]).title()}" if len(parts) > 1 else "iOS Unspecified"
-    else:
-        ios_version = "iOS Unspecified"
+    ios_version = OTHER_IOS
+    for ios_match in ios_pattern.finditer(clean_txt):
+        candidate = canonical_ios_label(ios_match.group(1))
+        if candidate != OTHER_IOS:
+            ios_version = candidate
+            break
 
     detected_feature, detected_issue = classify_feature_and_issue(clean_txt, taxonomy_cfg)
 

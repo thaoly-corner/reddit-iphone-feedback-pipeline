@@ -17,6 +17,7 @@ from config.pipeline_config import (
 )
 from ingestion.historical import run_historical_ingestion as runner
 from ingestion.historical.extract.bronze_zst_ingestor import build_bronze_parquet
+from nlp.entity_extraction.regex_extractor import extract_and_enrich_record
 from processing.batch.bronze_to_silver.spark_cleaner import build_spark_session
 from processing.batch.enrichment.silver_enrichment import (
     run_silver_comments_pipeline,
@@ -176,3 +177,17 @@ class CommentPipelineTestCase(unittest.TestCase):
     def test_end_to_end_medallion(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             test_end_to_end_posts_and_comments_medallion_pipeline(Path(td))
+
+    def test_silver_entity_canonicalization(self) -> None:
+        cfg = DomainTaxonomyConfig()
+        cases = [
+            ("iPhone 13Pro battery issue", "iPhone 13 Pro", "iOS Unspecified"),
+            ("iPhone13 Pro on ios 18.1 beta", "iPhone 13 Pro", "iOS 18.1 Beta"),
+            ("Iphone 13 screen flicker", "iPhone 13", "iOS Unspecified"),
+            ("iPhone 3 Pro and iPhone 9 on iOS 24.5", "Other / Unspecified", "iOS Unspecified"),
+            ("Upgraded from iPhone 9 to iPhone 16 Pro on iOS 24.5 then iOS 18.2", "iPhone 16 Pro", "iOS 18.2"),
+        ]
+        for title, exp_model, exp_ios in cases:
+            _, model, ios, _, _, _ = extract_and_enrich_record(title, "", "", cfg)
+            self.assertEqual(model, exp_model)
+            self.assertEqual(ios, exp_ios)
